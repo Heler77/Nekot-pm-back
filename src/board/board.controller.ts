@@ -27,8 +27,8 @@ export class BoardController {
 
   @UseGuards(ProjectAccessGuard)
   @Post('projects/:projectId/invite')
-  inviteMember(@Param('projectId') id: string, @Body('email') email: string) {
-    return this.boardService.inviteMember(id, email);
+  inviteMember(@Param('projectId') id: string, @Body() body: any) {
+    return this.boardService.inviteMember(id, body?.email ?? body?.identifier ?? body?.username);
   }
 
   // Columns
