@@ -5,6 +5,7 @@ import { User, UserDocument } from '../schemas/user.schema';
 import { Project, ProjectDocument } from '../schemas/project.schema';
 import { Column, ColumnDocument } from '../schemas/column.schema';
 import { Task, TaskDocument } from '../schemas/task.schema';
+import { MailService } from '../mail/mail.service';
 
 @Injectable()
 export class BoardService {
@@ -13,6 +14,7 @@ export class BoardService {
     @InjectModel(Project.name) private projectModel: Model<ProjectDocument>,
     @InjectModel(Column.name) private columnModel: Model<ColumnDocument>,
     @InjectModel(Task.name) private taskModel: Model<TaskDocument>,
+    private readonly mailService: MailService,
   ) {}
 
   private readonly userPublicFields = 'name username email avatar';
@@ -47,29 +49,109 @@ export class BoardService {
     return this.projectModel.findById(projectId).populate('ownerId members', this.userPublicFields);
   }
 
-  async inviteMember(projectId: string, identifier: string) {
+  async inviteMember(projectId: string, identifier: string, inviterName = 'Un compañero') {
     const normalized = (identifier || '').trim().toLowerCase();
     if (!normalized) {
       throw new BadRequestException('Debes ingresar un correo o nombre de usuario');
     }
 
+    const project = await this.projectModel.findById(projectId);
+    if (!project) throw new NotFoundException('Project not found');
+
     const user = await this.userModel.findOne({
       $or: [{ email: normalized }, { username: normalized }],
     });
-    if (!user) throw new NotFoundException('No se encontró un usuario con ese correo o nombre de usuario');
 
-    const project = await this.projectModel.findById(projectId);
-    if (!project) throw new NotFoundException('Project not found');
+    if (!user) {
+      const looksLikeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
+      if (!looksLikeEmail) {
+        throw new NotFoundException('No se encontró un usuario con ese nombre de usuario');
+      }
+
+      const pendingList = project.pendingInvites || [];
+      if (!pendingList.includes(normalized)) {
+        project.pendingInvites = [...pendingList, normalized];
+        await project.save();
+      }
+
+      const mailRes = await this.mailService.sendProjectInvite({
+        to: normalized,
+        projectTitle: project.title,
+        projectId: project._id.toString(),
+        inviterName,
+        isNewUser: true,
+      });
+
+      const populatedProject = await project.populate('ownerId members', this.userPublicFields);
+      const message = mailRes.sent
+        ? `✓ Invitación enviada por correo a ${normalized}`
+        : `⚠ Invitación pendiente guardada, pero el correo NO se envió: ${mailRes.reason}`;
+
+      return {
+        project: populatedProject,
+        emailSent: mailRes.sent,
+        pending: true,
+        message,
+      };
+    }
 
     const isAlreadyMember =
       project.ownerId.toString() === user._id.toString() ||
       project.members.some((m: any) => m.toString() === user._id.toString());
 
     if (isAlreadyMember) {
-      throw new BadRequestException('User is already a member');
+      throw new BadRequestException('El usuario ya es miembro del proyecto');
     }
 
     project.members.push(user._id as any);
+    if (user.email && project.pendingInvites?.length) {
+      project.pendingInvites = project.pendingInvites.filter(
+        (e) => e !== user.email?.toLowerCase(),
+      );
+    }
+    await project.save();
+    const populatedProject = await project.populate('ownerId members', this.userPublicFields);
+
+    const displayName = user.name || user.username || user.email || 'Miembro';
+    if (!user.email) {
+      return {
+        project: populatedProject,
+        emailSent: false,
+        pending: false,
+        message: `✓ ${displayName} agregado (cuenta sin correo registrado)`,
+      };
+    }
+
+    const mailRes = await this.mailService.sendProjectInvite({
+      to: user.email,
+      projectTitle: project.title,
+      projectId: project._id.toString(),
+      inviterName,
+      isNewUser: false,
+    });
+
+    const message = mailRes.sent
+      ? `✓ ${displayName} agregado y notificado por correo`
+      : `⚠ ${displayName} agregado, pero el correo NO se envió: ${mailRes.reason}`;
+
+    return {
+      project: populatedProject,
+      emailSent: mailRes.sent,
+      pending: false,
+      message,
+    };
+  }
+
+  async removePendingInvite(projectId: string, email: string, requestingUserId: string) {
+    const project = await this.projectModel.findById(projectId);
+    if (!project) throw new NotFoundException('Project not found');
+
+    if (project.ownerId.toString() !== requestingUserId.toString()) {
+      throw new ForbiddenException('Solo el dueño puede cancelar invitaciones');
+    }
+
+    const normalized = (email || '').trim().toLowerCase();
+    project.pendingInvites = (project.pendingInvites || []).filter((e) => e !== normalized);
     await project.save();
     return project.populate('ownerId members', this.userPublicFields);
   }

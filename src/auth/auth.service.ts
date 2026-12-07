@@ -10,6 +10,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { Model } from 'mongoose';
 import { User, UserDocument } from '../schemas/user.schema';
+import { Project, ProjectDocument } from '../schemas/project.schema';
 
 interface LocalJwtPayload {
   sub: string;
@@ -36,6 +37,7 @@ export class AuthService implements OnModuleInit {
 
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
+    @InjectModel(Project.name) private readonly projectModel: Model<ProjectDocument>,
     private readonly configService: ConfigService,
   ) {}
 
@@ -156,6 +158,18 @@ export class AuthService implements OnModuleInit {
     return this.userModel.findById(id);
   }
 
+  async claimPendingInvites(userId: string, email?: string): Promise<void> {
+    const normalizedEmail = (email || '').trim().toLowerCase();
+    if (!normalizedEmail) return;
+    await this.projectModel.updateMany(
+      { pendingInvites: normalizedEmail },
+      {
+        $addToSet: { members: userId },
+        $pull: { pendingInvites: normalizedEmail },
+      },
+    );
+  }
+
   async register(dto: RegisterDto) {
     const rawUsername = (dto.username || '').trim();
     const username = rawUsername.toLowerCase();
@@ -200,6 +214,7 @@ export class AuthService implements OnModuleInit {
     }
 
     const user = await this.userModel.create(userData);
+    await this.claimPendingInvites(user._id.toString(), user.email);
     const token = this.signLocalToken(user._id.toString());
     return {
       token,
@@ -235,6 +250,7 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException('Usuario o contraseña incorrectos');
     }
 
+    await this.claimPendingInvites(user._id.toString(), user.email);
     const token = this.signLocalToken(user._id.toString());
     return {
       token,

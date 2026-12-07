@@ -8,16 +8,21 @@ import {
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { User } from '../schemas/user.schema';
+import { Project } from '../schemas/project.schema';
 
 describe('AuthService', () => {
   let service: AuthService;
   let mockUserModel: any;
+  let mockProjectModel: any;
 
   beforeEach(async () => {
     mockUserModel = {
       findOne: jest.fn(),
       findById: jest.fn(),
       create: jest.fn(),
+    };
+    mockProjectModel = {
+      updateMany: jest.fn().mockResolvedValue({ modifiedCount: 0 }),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -26,6 +31,10 @@ describe('AuthService', () => {
         {
           provide: getModelToken(User.name),
           useValue: mockUserModel,
+        },
+        {
+          provide: getModelToken(Project.name),
+          useValue: mockProjectModel,
         },
         {
           provide: ConfigService,
@@ -136,5 +145,27 @@ describe('AuthService', () => {
     await expect(
       service.login({ identifier: 'google@example.com', password: 'anything' }),
     ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('claims pending project invitations when registering with email', async () => {
+    mockUserModel.findOne.mockResolvedValue(null);
+    mockUserModel.create.mockImplementation(async (data: any) => ({
+      _id: { toString: () => 'u99' },
+      ...data,
+    }));
+
+    await service.register({
+      username: 'invitado1',
+      password: 'Password123',
+      email: 'Invitado1@Gmail.com',
+    });
+
+    expect(mockProjectModel.updateMany).toHaveBeenCalledWith(
+      { pendingInvites: 'invitado1@gmail.com' },
+      {
+        $addToSet: { members: 'u99' },
+        $pull: { pendingInvites: 'invitado1@gmail.com' },
+      },
+    );
   });
 });

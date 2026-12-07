@@ -1,3 +1,10 @@
+import * as dns from 'node:dns';
+try {
+  dns.setServers(['8.8.8.8', '8.8.4.4']);
+} catch {
+  // Ignorar si el entorno restringe cambio de servidores DNS
+}
+
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 

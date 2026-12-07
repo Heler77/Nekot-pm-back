@@ -62,6 +62,7 @@ export class AuthGuard implements CanActivate {
         user = await this.userModel.create(createData);
       }
 
+      await this.authService.claimPendingInvites(user._id.toString(), user.email);
       request.user = user;
       return true;
     } catch (error) {
