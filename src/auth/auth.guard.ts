@@ -2,14 +2,16 @@ import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { FirebaseService } from './firebase.service';
+import { AuthService } from './auth.service';
 import { User, UserDocument } from '../schemas/user.schema';
 
 @Injectable()
 export class AuthGuard implements CanActivate {
   constructor(
     private firebaseService: FirebaseService,
+    private authService: AuthService,
     @InjectModel(User.name) private userModel: Model<UserDocument>,
-  ) {}
+  ) { }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
@@ -19,20 +21,48 @@ export class AuthGuard implements CanActivate {
     }
 
     const token = authHeader.split('Bearer ')[1];
+
+    // 1. Check local JWT (username/password accounts)
+    const localPayload = this.authService.verifyLocalToken(token);
+    if (localPayload) {
+      const localUser = await this.authService.findUserById(localPayload.sub);
+      if (!localUser) {
+        throw new UnauthorizedException('Invalid token');
+      }
+      request.user = localUser;
+      return true;
+    }
+
+    // 2. Fallback to Firebase ID Token (Google login)
     try {
       const decodedToken = await this.firebaseService.getAuth().verifyIdToken(token);
-      
-      // Encontrar o crear usuario
+      const email = decodedToken.email?.toLowerCase();
+
       let user = await this.userModel.findOne({ firebaseUid: decodedToken.uid });
-      if (!user) {
-        user = await this.userModel.create({
-          firebaseUid: decodedToken.uid,
-          email: decodedToken.email,
-          name: decodedToken.name || decodedToken.email?.split('@')[0],
-          avatar: decodedToken.picture || '',
-        });
+      if (!user && email) {
+        user = await this.userModel.findOne({ email });
+        if (user) {
+          user.firebaseUid = decodedToken.uid;
+          if (!user.avatar && decodedToken.picture) {
+            user.avatar = decodedToken.picture;
+          }
+          await user.save();
+        }
       }
-      
+
+      if (!user) {
+        const createData: Partial<User> = {
+          firebaseUid: decodedToken.uid,
+          name: decodedToken.name || email?.split('@')[0] || 'Usuario',
+          avatar: decodedToken.picture || '',
+        };
+        if (email) {
+          createData.email = email;
+        }
+        user = await this.userModel.create(createData);
+      }
+
+      await this.authService.claimPendingInvites(user._id.toString(), user.email);
       request.user = user;
       return true;
     } catch (error) {

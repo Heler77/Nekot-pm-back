@@ -5,6 +5,7 @@ import { User, UserDocument } from '../schemas/user.schema';
 import { Project, ProjectDocument } from '../schemas/project.schema';
 import { Column, ColumnDocument } from '../schemas/column.schema';
 import { Task, TaskDocument } from '../schemas/task.schema';
+import { MailService } from '../mail/mail.service';
 
 @Injectable()
 export class BoardService {
@@ -13,12 +14,15 @@ export class BoardService {
     @InjectModel(Project.name) private projectModel: Model<ProjectDocument>,
     @InjectModel(Column.name) private columnModel: Model<ColumnDocument>,
     @InjectModel(Task.name) private taskModel: Model<TaskDocument>,
+    private readonly mailService: MailService,
   ) {}
+
+  private readonly userPublicFields = 'name username email avatar';
 
   async getProjects(userId: string) {
     return this.projectModel.find({
       $or: [{ ownerId: userId }, { members: userId }],
-    }).populate('ownerId members', 'name email avatar');
+    }).populate('ownerId members', this.userPublicFields);
   }
 
   async createProject(userId: string, body: any) {
@@ -42,23 +46,114 @@ export class BoardService {
   }
 
   async getProject(projectId: string) {
-    return this.projectModel.findById(projectId).populate('ownerId members', 'name email avatar');
+    return this.projectModel.findById(projectId).populate('ownerId members', this.userPublicFields);
   }
 
-  async inviteMember(projectId: string, email: string) {
-    const user = await this.userModel.findOne({ email });
-    if (!user) throw new NotFoundException('User with that email not found');
+  async inviteMember(projectId: string, identifier: string, inviterName = 'Un compañero') {
+    const normalized = (identifier || '').trim().toLowerCase();
+    if (!normalized) {
+      throw new BadRequestException('Debes ingresar un correo o nombre de usuario');
+    }
 
     const project = await this.projectModel.findById(projectId);
     if (!project) throw new NotFoundException('Project not found');
 
-    if (project.ownerId.toString() === user._id.toString() || project.members.includes(user._id as any)) {
-      throw new BadRequestException('User is already a member');
+    const user = await this.userModel.findOne({
+      $or: [{ email: normalized }, { username: normalized }],
+    });
+
+    if (!user) {
+      const looksLikeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
+      if (!looksLikeEmail) {
+        throw new NotFoundException('No se encontró un usuario con ese nombre de usuario');
+      }
+
+      const pendingList = project.pendingInvites || [];
+      if (!pendingList.includes(normalized)) {
+        project.pendingInvites = [...pendingList, normalized];
+        await project.save();
+      }
+
+      const mailRes = await this.mailService.sendProjectInvite({
+        to: normalized,
+        projectTitle: project.title,
+        projectId: project._id.toString(),
+        inviterName,
+        isNewUser: true,
+      });
+
+      const populatedProject = await project.populate('ownerId members', this.userPublicFields);
+      const message = mailRes.sent
+        ? `✓ Invitación enviada por correo a ${normalized}`
+        : `⚠ Invitación pendiente guardada, pero el correo NO se envió: ${mailRes.reason}`;
+
+      return {
+        project: populatedProject,
+        emailSent: mailRes.sent,
+        pending: true,
+        message,
+      };
+    }
+
+    const isAlreadyMember =
+      project.ownerId.toString() === user._id.toString() ||
+      project.members.some((m: any) => m.toString() === user._id.toString());
+
+    if (isAlreadyMember) {
+      throw new BadRequestException('El usuario ya es miembro del proyecto');
     }
 
     project.members.push(user._id as any);
+    if (user.email && project.pendingInvites?.length) {
+      project.pendingInvites = project.pendingInvites.filter(
+        (e) => e !== user.email?.toLowerCase(),
+      );
+    }
     await project.save();
-    return project;
+    const populatedProject = await project.populate('ownerId members', this.userPublicFields);
+
+    const displayName = user.name || user.username || user.email || 'Miembro';
+    if (!user.email) {
+      return {
+        project: populatedProject,
+        emailSent: false,
+        pending: false,
+        message: `✓ ${displayName} agregado (cuenta sin correo registrado)`,
+      };
+    }
+
+    const mailRes = await this.mailService.sendProjectInvite({
+      to: user.email,
+      projectTitle: project.title,
+      projectId: project._id.toString(),
+      inviterName,
+      isNewUser: false,
+    });
+
+    const message = mailRes.sent
+      ? `✓ ${displayName} agregado y notificado por correo`
+      : `⚠ ${displayName} agregado, pero el correo NO se envió: ${mailRes.reason}`;
+
+    return {
+      project: populatedProject,
+      emailSent: mailRes.sent,
+      pending: false,
+      message,
+    };
+  }
+
+  async removePendingInvite(projectId: string, email: string, requestingUserId: string) {
+    const project = await this.projectModel.findById(projectId);
+    if (!project) throw new NotFoundException('Project not found');
+
+    if (project.ownerId.toString() !== requestingUserId.toString()) {
+      throw new ForbiddenException('Solo el dueño puede cancelar invitaciones');
+    }
+
+    const normalized = (email || '').trim().toLowerCase();
+    project.pendingInvites = (project.pendingInvites || []).filter((e) => e !== normalized);
+    await project.save();
+    return project.populate('ownerId members', this.userPublicFields);
   }
 
   async getColumns(projectId: string) {
@@ -91,7 +186,7 @@ export class BoardService {
     return this.taskModel
       .find({ projectId })
       .sort('position')
-      .populate('assigneeId assigneeIds', 'name email avatar');
+      .populate('assigneeId assigneeIds', this.userPublicFields);
   }
 
   async createTask(projectId: string, body: any) {
@@ -99,7 +194,7 @@ export class BoardService {
       ...body,
       projectId,
     });
-    return task.populate('assigneeIds', 'name email avatar');
+    return task.populate('assigneeIds', this.userPublicFields);
   }
 
   async updateTask(projectId: string, taskId: string, body: any) {
@@ -111,7 +206,7 @@ export class BoardService {
     if (body.assigneeIds !== undefined) task.assigneeIds = body.assigneeIds;
 
     await task.save();
-    return task.populate('assigneeIds', 'name email avatar');
+    return task.populate('assigneeIds', this.userPublicFields);
   }
 
   async deleteTask(projectId: string, taskId: string) {
@@ -147,7 +242,7 @@ export class BoardService {
     }
 
     await project.save();
-    return project.populate('ownerId members', 'name email avatar');
+    return project.populate('ownerId members', this.userPublicFields);
   }
 
   async deleteProject(projectId: string, userId: string) {
@@ -179,7 +274,7 @@ export class BoardService {
       (m: any) => m.toString() !== memberId.toString(),
     ) as any;
     await project.save();
-    return project.populate('ownerId members', 'name email avatar');
+    return project.populate('ownerId members', this.userPublicFields);
   }
 
   async removeLink(projectId: string, key: string) {
@@ -191,6 +286,6 @@ export class BoardService {
     project.additionalInfo = info;
     project.markModified('additionalInfo');
     await project.save();
-    return project.populate('ownerId members', 'name email avatar');
+    return project.populate('ownerId members', this.userPublicFields);
   }
 }

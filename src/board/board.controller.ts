@@ -27,8 +27,19 @@ export class BoardController {
 
   @UseGuards(ProjectAccessGuard)
   @Post('projects/:projectId/invite')
-  inviteMember(@Param('projectId') id: string, @Body('email') email: string) {
-    return this.boardService.inviteMember(id, email);
+  inviteMember(@Request() req, @Param('projectId') id: string, @Body() body: any) {
+    const inviterName = req.user?.name || req.user?.username || req.user?.email || 'Un compañero';
+    return this.boardService.inviteMember(
+      id,
+      body?.email ?? body?.identifier ?? body?.username,
+      inviterName,
+    );
+  }
+
+  @UseGuards(ProjectAccessGuard)
+  @Delete('projects/:projectId/pending-invites')
+  removePendingInvite(@Request() req, @Param('projectId') id: string, @Body('email') email: string) {
+    return this.boardService.removePendingInvite(id, email, req.user._id);
   }
 
   // Columns

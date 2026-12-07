@@ -22,6 +22,9 @@ export class Project {
 
   @Prop({ type: [{ type: Types.ObjectId, ref: 'User' }], default: [] })
   members: Types.ObjectId[] | string[];
+
+  @Prop({ type: [String], default: [] })
+  pendingInvites: string[];
 }
 
 export const ProjectSchema = SchemaFactory.createForClass(Project);
